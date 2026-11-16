@@ -16,7 +16,7 @@ std::string methodName(const bufsc::ServiceDef& service, const bufsc::RpcMethod&
 bool inMainFile(const bufsc::Schema& schema, const bufsc::Definition& def) { return def.file == schema.mainFile; }
 
 std::string stemOf(const std::string& path) {
-    const size_t slash = path.rfind('/');
+    const size_t slash = path.find_last_of("/\\");  // either separator: a Windows path may use both
     std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
     const size_t dot = name.rfind('.');
     return dot == std::string::npos ? name : name.substr(0, dot);
