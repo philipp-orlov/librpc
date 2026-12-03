@@ -16,7 +16,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, sys.argv[2])
 sys.path.insert(0, os.path.join(HERE, ".."))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "libbufs", "python"))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "deps", "libbufs", "python"))
 
 import calc_bufs as calc  # noqa: E402
 import kitchen_bufs as kitchen  # noqa: E402

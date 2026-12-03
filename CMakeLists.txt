@@ -26,8 +26,10 @@ option(RPC_BUILD_EXAMPLES "Build the examples" ON)
 option(RPC_BUILD_BENCHMARKS "Build the benchmark (bench/)" OFF)
 option(RPC_WITH_TLS "wss:// (needs OpenSSL; libhttp is built with HTTP_WITH_SSL)" OFF)
 
-set(RPC_BUFS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../libbufs" CACHE PATH "Source directory of libbufs")
-set(RPC_HTTP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../libhttp" CACHE PATH "Source directory of libhttp")
+# The git submodules in deps/ by default. Their own deps/ stay empty: each gets its directories from here.
+set(RPC_BUFS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libbufs" CACHE PATH "Source directory of libbufs")
+set(RPC_HTTP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libhttp" CACHE PATH "Source directory of libhttp")
+set(RPC_LIBCORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/libcore" CACHE PATH "Source directory of libcore")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -39,31 +41,35 @@ endif()
 
 find_package(Threads REQUIRED)
 
-# --- siblings -----------------------------------------------------------------------------------------------
+# --- dependencies -------------------------------------------------------------------------------------------
 if(NOT TARGET bufs::bufs)
     if(NOT EXISTS "${RPC_BUFS_DIR}/CMakeLists.txt")
-        message(FATAL_ERROR "libbufs not found. Point -DRPC_BUFS_DIR at it.")
+        message(FATAL_ERROR "libbufs not found. Run: git submodule update --init (or set RPC_BUFS_DIR).")
     endif()
     set(BUFS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(BUFS_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+    set(BUFS_LIBCORE_DIR "${RPC_LIBCORE_DIR}" CACHE PATH "" FORCE)
     add_subdirectory("${RPC_BUFS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/bufs")
 endif()
 if(NOT TARGET http)
     if(NOT EXISTS "${RPC_HTTP_DIR}/CMakeLists.txt")
-        message(FATAL_ERROR "libhttp not found. Point -DRPC_HTTP_DIR at it.")
+        message(FATAL_ERROR "libhttp not found. Run: git submodule update --init (or set RPC_HTTP_DIR).")
     endif()
     set(HTTP_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(HTTP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(HTTP_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+    set(HTTP_LIBCORE_DIR "${RPC_LIBCORE_DIR}" CACHE PATH "" FORCE)
     if(RPC_WITH_TLS)
         set(HTTP_WITH_SSL ON CACHE BOOL "" FORCE)
     endif()
     add_subdirectory("${RPC_HTTP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/http")
 endif()
 
-# libcore supplies libschema (the .bufs front end): a sibling checkout by default.
-set(RPC_LIBCORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../libcore" CACHE PATH "Path to a libcore checkout")
+# libcore supplies libschema (the .bufs front end).
 if(NOT TARGET core::schema)
+    if(NOT EXISTS "${RPC_LIBCORE_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "libcore not found. Run: git submodule update --init (or set RPC_LIBCORE_DIR).")
+    endif()
     set(CORE_BUILD_TESTS OFF CACHE BOOL "")
     add_subdirectory("${RPC_LIBCORE_DIR}" libcore)
 endif()

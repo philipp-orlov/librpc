@@ -51,6 +51,9 @@ tables you have defined yourself ("the table form"); the signatures above are th
 
 ### Build
 
+libbufs, libhttp and libcore are git submodules in `deps/`. Run `git submodule update --init` after the clone. To build
+against other checkouts, set `RPC_BUFS_DIR`, `RPC_HTTP_DIR` and `RPC_LIBCORE_DIR`.
+
 ```cmake
 add_subdirectory(librpc)                       # brings libhttp and libbufs along (RPC_HTTP_DIR, RPC_BUFS_DIR)
 add_executable(calc_server calc_server.cpp)

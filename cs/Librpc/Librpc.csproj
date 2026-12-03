@@ -12,6 +12,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="*.cs" />
-    <ProjectReference Include="../../../libbufs/cs/Bufs/Bufs.csproj" />
+    <ProjectReference Include="../../deps/libbufs/cs/Bufs/Bufs.csproj" />
   </ItemGroup>
 </Project>

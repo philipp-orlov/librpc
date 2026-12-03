@@ -94,7 +94,7 @@ try:
         os.makedirs(os.path.dirname(layout))
         shutil.move(src, layout)
         os.symlink(os.path.abspath(os.path.join(here, "..", "ts")), os.path.join(work, "layout", "ts"))
-        os.symlink(os.path.abspath(os.path.join(here, "..", "..", "libbufs")), os.path.join(work, "layout", "libbufs"))
+        os.symlink(os.path.abspath(os.path.join(here, "..", "deps")), os.path.join(work, "layout", "deps"))
         bundle = os.path.join(work, "calc_client.mjs")
         r = run([args.esbuild, os.path.join(layout, "calc_client.ts"), "--bundle", "--platform=node", "--format=esm", f"--outfile={bundle}", "--log-level=warning"])
         if r.returncode:
