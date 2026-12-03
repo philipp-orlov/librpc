@@ -27,7 +27,9 @@ for (const schema of ['examples/calc.bufs', 'tests/kitchen.bufs']) {
   run(rpcc, ['-o', gen, '--no-cpp', '--ts', '--ts-runtime', '../../src/index', path.join(root, schema)]);
 }
 const bundle = path.join(work, 'interop.test.mjs');
-run(path.join(root, 'ts/node_modules/.bin/esbuild'), [
+// On Windows, .bin/esbuild is a shell script: run the native program.
+const esbuild = process.platform === 'win32' ? `@esbuild/win32-${process.arch}/esbuild.exe` : '.bin/esbuild';
+run(path.join(root, 'ts/node_modules', esbuild), [
   path.join(here, 'interop.test.ts'),
   '--bundle',
   '--platform=node',

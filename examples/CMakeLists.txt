@@ -14,7 +14,7 @@ find_program(RPC_PYTHON_EXAMPLES NAMES python3 python)
 if(RPC_PYTHON_EXAMPLES AND RPC_BUILD_TESTS)
     find_program(RPC_EXAMPLES_NODE node)
     find_program(RPC_EXAMPLES_DOTNET dotnet HINTS $ENV{DOTNET_ROOT} $ENV{HOME}/.dotnet)
-    find_program(RPC_EXAMPLES_ESBUILD esbuild HINTS ${CMAKE_CURRENT_SOURCE_DIR}/../ts/node_modules/.bin NO_DEFAULT_PATH)
+    find_program(RPC_EXAMPLES_ESBUILD esbuild HINTS ${CMAKE_CURRENT_SOURCE_DIR}/../ts/node_modules/@esbuild/win32-x64 ${CMAKE_CURRENT_SOURCE_DIR}/../ts/node_modules/.bin NO_DEFAULT_PATH)
     set(example_args --server $<TARGET_FILE:rpc_example_calc_server> --rpcc $<TARGET_FILE:rpcc> --cpp $<TARGET_FILE:rpc_example_calc_client>
                     --python ${RPC_PYTHON_EXAMPLES} --work ${CMAKE_CURRENT_BINARY_DIR}/run)
     if(RPC_EXAMPLES_NODE)  # the client needs Node's global WebSocket, Node 22+ (README)

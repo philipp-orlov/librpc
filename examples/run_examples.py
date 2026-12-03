@@ -83,7 +83,7 @@ try:
     if args.node and args.esbuild:
         gen = os.path.join(work, "ts-gen")
         os.makedirs(gen)
-        r = run([args.rpcc, "--no-cpp", "--ts", "--ts-runtime", os.path.join(here, "..", "ts", "src", "index"), "-o", gen, calc])
+        r = run([args.rpcc, "--no-cpp", "--ts", "--ts-runtime", os.path.join(here, "..", "ts", "src", "index").replace(os.sep, "/"), "-o", gen, calc])
         if r.returncode:
             sys.exit(r.stderr)
         src = os.path.join(work, "ts-src")
@@ -93,8 +93,11 @@ try:
         layout = os.path.join(work, "layout", "examples", "ts")
         os.makedirs(os.path.dirname(layout))
         shutil.move(src, layout)
-        os.symlink(os.path.abspath(os.path.join(here, "..", "ts")), os.path.join(work, "layout", "ts"))
-        os.symlink(os.path.abspath(os.path.join(here, "..", "deps")), os.path.join(work, "layout", "deps"))
+        link = os.symlink
+        if os.name == "nt":  # a junction: a symlink takes a privilege on Windows
+            from _winapi import CreateJunction as link
+        link(os.path.abspath(os.path.join(here, "..", "ts")), os.path.join(work, "layout", "ts"))
+        link(os.path.abspath(os.path.join(here, "..", "deps")), os.path.join(work, "layout", "deps"))
         bundle = os.path.join(work, "calc_client.mjs")
         r = run([args.esbuild, os.path.join(layout, "calc_client.ts"), "--bundle", "--platform=node", "--format=esm", f"--outfile={bundle}", "--log-level=warning"])
         if r.returncode:

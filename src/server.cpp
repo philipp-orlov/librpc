@@ -557,6 +557,8 @@ public:
             status = Status(Code::Unavailable, "client is not reading its stream");
         else if (status.code() == Code::Cancelled && ep_.closing.load())
             status = Status(Code::Unavailable, "server is shutting down");  // cancelled because we are going away
+        else if (status.code() == Code::Cancelled && Clock::now() >= call->deadline)
+            status = deadlineOrCancelled(*call);  // the handler saw the deadline as a cancellation
         if (!sentResponse) {
             try {
                 sendEnd(call->id, status);
