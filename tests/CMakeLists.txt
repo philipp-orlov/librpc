@@ -1,13 +1,13 @@
 set(examples ${CMAKE_CURRENT_SOURCE_DIR}/../examples)
 
-if(WIN32)
-    # test_rpc.cpp is POSIX throughout (posix_spawn, memfds, the rings). The local transport here is a stream on an AF_UNIX
-    # socket, which has its own test against the same Calc service.
-    add_executable(rpc_test_local_windows test_local_windows.cpp)
-    rpc_generate(rpc_test_local_windows SCHEMAS ${examples}/calc.bufs)
-    target_include_directories(rpc_test_local_windows PRIVATE ${examples} ${CMAKE_CURRENT_SOURCE_DIR}/../src)
-    add_test(NAME rpc_local_windows COMMAND rpc_test_local_windows)
-    set_tests_properties(rpc_local_windows PROPERTIES TIMEOUT 120)
+if(WIN32 OR APPLE)
+    # test_rpc.cpp needs memfds and the rings, which Windows and macOS do not have. The local transport here is a stream on an
+    # AF_UNIX socket, which has its own test against the same Calc service.
+    add_executable(rpc_test_local_stream test_local_stream.cpp)
+    rpc_generate(rpc_test_local_stream SCHEMAS ${examples}/calc.bufs)
+    target_include_directories(rpc_test_local_stream PRIVATE ${examples} ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    add_test(NAME rpc_local_stream COMMAND rpc_test_local_stream)
+    set_tests_properties(rpc_local_stream PROPERTIES TIMEOUT 120)
 else()
     add_executable(rpc_test_rpc test_rpc.cpp)
     rpc_generate(rpc_test_rpc SCHEMAS ${examples}/calc.bufs ${CMAKE_CURRENT_SOURCE_DIR}/kitchen.bufs)

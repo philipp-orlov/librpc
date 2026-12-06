@@ -94,7 +94,10 @@ set(RPC_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 add_library(rpc STATIC src/memory.cpp src/status.cpp src/arena.cpp src/server.cpp src/client.cpp)
 if(WIN32)
     # The local transport on Windows is a length-prefixed stream on an AF_UNIX socket (no shared-memory rings).
-    target_sources(rpc PRIVATE src/stream_socket.cpp)
+    target_sources(rpc PRIVATE src/stream_socket.cpp src/stream_frame.cpp)
+elseif(APPLE)
+    # macOS has the same stream transport: no memfd and no SOCK_SEQPACKET on AF_UNIX there.
+    target_sources(rpc PRIVATE src/stream_socket_posix.cpp src/stream_frame.cpp)
 endif()
 add_library(rpc::rpc ALIAS rpc)
 target_include_directories(rpc PUBLIC

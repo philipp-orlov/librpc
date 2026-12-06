@@ -1,8 +1,12 @@
-// The local transport on Windows (unix:// URLs over an AF_UNIX stream socket, src/stream_socket.hpp), through the Calc example:
+// The local transport on Windows and macOS (unix:// URLs over an AF_UNIX stream socket, src/stream_socket.hpp), through the Calc example:
 // calls, streams of both kinds, flow control, many threads, the peer's identity, refusal, a stale socket file, and what a
 // shut-down server leaves. test_rpc.cpp covers the same API on the platforms with shared-memory rings; it needs POSIX.
+#if defined(_WIN32)
 #include "sys/net.hpp"  // winsock2.h first: <windows.h> alone brings in the old winsock.h
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -53,8 +57,16 @@ bool throwsAnything(Fn&& fn) {
     return false;
 }
 
+int currentPid() {
+#if defined(_WIN32)
+    return static_cast<int>(::GetCurrentProcessId());
+#else
+    return static_cast<int>(::getpid());
+#endif
+}
+
 std::string socketPath(const char* name) {
-    return (std::filesystem::temp_directory_path() / ("librpc-test-" + std::to_string(::GetCurrentProcessId()) + "-" + name + ".sock"))
+    return (std::filesystem::temp_directory_path() / ("librpc-test-" + std::to_string(currentPid()) + "-" + name + ".sock"))
         .string();
 }
 
@@ -165,8 +177,12 @@ void testIdentityAndRefusal() {
         endpoint.add(calc).listenLocal(path);
         rpc::Client connection = rpc::Client::connect("unix://" + path);
         CHECK(local);
-        CHECK(pid == static_cast<int>(::GetCurrentProcessId()));
+        CHECK(pid == currentPid());
+#if defined(_WIN32)
         CHECK(uid == 0);  // this process is the server's own account: "the owner"
+#else
+        CHECK(uid == static_cast<int>(::geteuid()));  // the kernel's uid of the peer
+#endif
         CHECK(address.rfind("pid:", 0) == 0);
         CHECK(CalcClient(connection).Add(1, 2) == 3);
     }

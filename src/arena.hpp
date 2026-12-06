@@ -17,9 +17,9 @@
 #include "bufs/fd.hpp"
 #include "rpc/shared.hpp"
 
-#if defined(_WIN32)
-// Windows has no sealed anonymous shared memory to hand to another process, so a shared area is never offered there (the
-// Hello says so) and these classes exist only to keep the rest of the protocol core the same. create() and adopt() refuse.
+#if defined(_WIN32) || defined(__APPLE__)
+// Windows and macOS have no sealed anonymous shared memory to hand to another process, so a shared area is never offered there
+// (the Hello says so) and these classes exist only to keep the rest of the protocol core the same. create() and adopt() refuse.
 #else
 #include "bufs/shm.hpp"
 #endif
@@ -70,7 +70,7 @@ public:
 private:
     ClientArena() = default;
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     struct NoMemory {
         int fd() const noexcept { return -1; }
         uint8_t* data() const noexcept { return nullptr; }

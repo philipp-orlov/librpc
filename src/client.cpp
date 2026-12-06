@@ -15,7 +15,7 @@
 #include <optional>
 #include <thread>
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
 #include "stream_socket.hpp"
 #else
 #include "bufs/local.hpp"
@@ -97,10 +97,10 @@ private:
     InboundMemory memory_;
 };
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
 
-// The local transport on Windows: frames behind a length on an AF_UNIX stream socket (stream_socket.hpp). No rings and no
-// shared area; the handshake is the same IpcHello, without a channel.
+// The local transport on Windows and macOS: frames behind a length on an AF_UNIX stream socket (stream_socket.hpp). No rings
+// and no shared area; the handshake is the same IpcHello, without a channel.
 class LocalClientLink final : public ClientLink {
 public:
     LocalClientLink(const std::string& path, const ClientOptions& options) : memory_(options.inboundMemory) {

@@ -3,20 +3,20 @@
 
 #include "arena.hpp"
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
 
 #include <system_error>
 
 namespace rpc::detail {
 
 std::shared_ptr<ClientArena> ClientArena::create(uint64_t, const DeviceRegistration&) {
-    throw std::system_error(std::make_error_code(std::errc::function_not_supported), "no shared areas on Windows");
+    throw std::system_error(std::make_error_code(std::errc::function_not_supported), "no shared areas on Windows and macOS");
 }
 
 ClientArena::~ClientArena() = default;
 
 SessionArena* SessionArena::adopt(bufs::Fd, uint64_t, const std::shared_ptr<ArenaAccount>&, const char*& why) {
-    why = "shared areas are not available on Windows";
+    why = "shared areas are not available on Windows and macOS";
     return nullptr;
 }
 

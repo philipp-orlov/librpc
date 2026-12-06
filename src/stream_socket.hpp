@@ -1,14 +1,15 @@
 // Copyright (c) 2026 Philipp Orlov
 // SPDX-License-Identifier: Apache-2.0
 
-// The local transport on Windows: an AF_UNIX stream socket carrying the same frames as the WebSocket and the shared-memory
-// rings, each behind a 4-byte length. Windows has no sealed anonymous shared memory, no descriptor passing and no cross-process
-// futex, so the rings and the shared area (rpc/shared.hpp) are not available there; everything else about a local connection
-// (unix:// URLs, listenLocal, Handshake with the peer's identity, authorize) is the same.
+// The local transport on Windows and macOS: an AF_UNIX stream socket carrying the same frames as the WebSocket and the
+// shared-memory rings, each behind a 4-byte length. Windows has no sealed anonymous shared memory, no descriptor passing and no
+// cross-process futex. macOS has no memfd and no SOCK_SEQPACKET on AF_UNIX. So the rings and the shared area (rpc/shared.hpp)
+// are not available there; everything else about a local connection (unix:// URLs, listenLocal, Handshake with the peer's
+// identity, authorize) is the same. stream_socket.cpp is the Windows code, stream_socket_posix.cpp the macOS code.
 #pragma once
 
-#if !defined(_WIN32)
-#error "stream_socket.hpp is the Windows local transport"
+#if !defined(_WIN32) && !defined(__APPLE__)
+#error "stream_socket.hpp is the local transport of Windows and macOS"
 #endif
 
 #include <cstddef>
@@ -26,6 +27,11 @@ struct PeerIdentity {
     /// The peer runs as the same account as this process, or is an elevated administrator. The Windows reading of "the
     /// owner": the server sets Handshake::uid to 0 for such a peer and to -1 for any other.
     bool owner = false;
+#if !defined(_WIN32)
+    /// macOS: the peer's user and group, as the kernel says (getpeereid).
+    int uid = -1;
+    int gid = -1;
+#endif
 };
 
 class StreamSocket {
@@ -49,7 +55,12 @@ public:
     static StreamSocket connect(const std::string& path, int timeoutMillis);
     /// Listens at `path`. A socket file left by a process that died is replaced; one another process listens on is an error.
     /// The listener is non-blocking. Throws std::runtime_error.
+#if defined(_WIN32)
     static StreamSocket listen(const std::string& path);
+#else
+    /// The socket file gets the file mode `mode` before the listener accepts connections.
+    static StreamSocket listen(const std::string& path, unsigned mode = 0666);
+#endif
 
     /// A new connection (blocking), or an empty socket when none waits.
     StreamSocket accept() const;

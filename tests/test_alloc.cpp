@@ -236,7 +236,9 @@ int main(int argc, char** argv) {
         measure("local socket", "unix://" + path, 1);
         measure("WebSocket", "ws://127.0.0.1:18950/rpc", 10);
     }
+#if !defined(__APPLE__)  // macOS has no shared areas (src/stream_socket.hpp)
     measureBlobs("unix://" + path);
+#endif
     listener.stop();
     server.join();
     std::printf("%s\n", g_failures ? "FAILED" : "ok");

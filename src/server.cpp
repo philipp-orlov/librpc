@@ -21,7 +21,7 @@
 #include <thread>
 #include <unordered_map>
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
 #include "stream_socket.hpp"
 #else
 #include "bufs/local.hpp"
@@ -279,7 +279,7 @@ struct EndpointImpl {
     std::mutex localMutex;
     std::list<std::unique_ptr<LocalConnection>> localConnections;
     std::thread acceptor;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     StreamSocket listener;
 #else
     bufs::local::Socket listener;
@@ -1389,10 +1389,10 @@ private:
 
 // ---- local transport: a socket for the handshake and for noticing a dead peer, two shared-memory rings for the frames
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
 
-// On Windows the frames travel on the AF_UNIX stream socket itself (stream_socket.hpp), one length-prefixed frame after
-// another; the same socket tells the reading thread that the peer has gone. There is no shared area.
+// On Windows and macOS the frames travel on the AF_UNIX stream socket itself (stream_socket.hpp), one length-prefixed frame
+// after another; the same socket tells the reading thread that the peer has gone. There is no shared area.
 class LocalServerLink final : public ServerLink {
 public:
     LocalServerLink(EndpointImpl& endpoint, StreamSocket socket, std::string peer)
@@ -1685,6 +1685,8 @@ void EndpointImpl::listenLocal(const std::string& path, LocalOptions local) {
 #if defined(_WIN32)
     (void)local;  // the file's mode: who may connect is the peer check in authorize (Handshake::uid), and the folder's rights
     listener = StreamSocket::listen(path);
+#elif defined(__APPLE__)
+    listener = StreamSocket::listen(path, local.mode);
 #else
     listener = bufs::local::Socket::listen(path, static_cast<mode_t>(local.mode));
 #endif
@@ -1693,7 +1695,7 @@ void EndpointImpl::listenLocal(const std::string& path, LocalOptions local) {
 
 void EndpointImpl::acceptLoop() {
     while (!closing.load()) {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
         if (listener.waitReadable(100)) {
             for (;;) {
                 StreamSocket socket;
@@ -1718,6 +1720,12 @@ void EndpointImpl::acceptLoop() {
                         uint32_t pid;
                         int uid, gid;
                     } peer{identity.pid, identity.owner ? 0 : -1, -1};
+#elif defined(__APPLE__)
+                    const PeerIdentity identity = socket.peer();
+                    struct {
+                        uint32_t pid;
+                        int uid, gid;
+                    } peer{identity.pid, identity.uid, identity.gid};
 #else
                     const ucred peer = socket.peer();
 #endif
@@ -1750,7 +1758,7 @@ void EndpointImpl::acceptLoop() {
                             principal = std::move(std::get<Principal>(result));
                         }
                     }
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
                     hello.arenaMiB = 0;  // no shared areas here
                     if (refusal) {
                         hello.status = refusal;
