@@ -113,6 +113,9 @@ public:
     /// connection ends.
     std::shared_ptr<void> sessionState() const;
     void setSessionState(std::shared_ptr<void> state) const;
+    /// Takes the bytes of this connection out of the byte counts of Endpoint::Stats, those before and those after:
+    /// for a call that reads the counts, so that it does not count itself.
+    void leaveOutOfStats() const;
     template <class T>
     std::shared_ptr<T> sessionState() const {
         return std::static_pointer_cast<T>(sessionState());

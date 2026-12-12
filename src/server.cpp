@@ -393,8 +393,19 @@ public:
     bool sendFrame(const uint8_t* envelope, size_t envelopeSize, const uint8_t* body, size_t bodySize) {
         if (!link_->send(envelope, envelopeSize, body, bodySize))
             return false;
-        ep_.bytesOut[local_].fetch_add(envelopeSize + bodySize, std::memory_order_relaxed);
+        if (!uncounted_.load(std::memory_order_relaxed)) {
+            ep_.bytesOut[local_].fetch_add(envelopeSize + bodySize, std::memory_order_relaxed);
+            bytesOut_.fetch_add(envelopeSize + bodySize, std::memory_order_relaxed);
+        }
         return true;
+    }
+
+    // ServerContext::leaveOutOfStats: takes the bytes of this connection out of the counts, and counts no more.
+    void leaveOutOfStats() {
+        if (uncounted_.exchange(true))
+            return;
+        ep_.bytesIn[local_].fetch_sub(bytesIn_.load(), std::memory_order_relaxed);
+        ep_.bytesOut[local_].fetch_sub(bytesOut_.load(), std::memory_order_relaxed);
     }
 
     // ---- frames in (the transport's reading thread) ----
@@ -402,7 +413,10 @@ public:
     // `onReader`: the calling thread belongs to this connection alone (a local connection's reader), so a short
     // handler may run on it.
     void onFrame(Block frameBuffer, size_t size, bool onReader) {
-        ep_.bytesIn[local_].fetch_add(size, std::memory_order_relaxed);
+        if (!uncounted_.load(std::memory_order_relaxed)) {
+            ep_.bytesIn[local_].fetch_add(size, std::memory_order_relaxed);
+            bytesIn_.fetch_add(size, std::memory_order_relaxed);
+        }
         Frame frame;
         if (!parseFrame(frameBuffer.data(), size, frame))
             return fail(1002, "malformed frame");
@@ -1216,6 +1230,8 @@ private:
     std::optional<Principal> principal_;
     bool authenticatedByHandshake_ = false;
     bool local_ = false;  // a local link, else a WebSocket (Endpoint::Stats counts the bytes of each apart)
+    std::atomic<uint64_t> bytesIn_{0}, bytesOut_{0};  // the bytes of this connection in Endpoint::Stats
+    std::atomic<bool> uncounted_{false};               // leaveOutOfStats
     bool needsPrincipal_ = false;
     Phase phase_ = Phase::AwaitHello;  // the reading thread only
     size_t maxFrame_ = 1 << 20;
@@ -1907,6 +1923,7 @@ void ServerContext::onCancel(std::function<void()> hook) const {
     }
 }
 std::shared_ptr<void> ServerContext::sessionState() const { return call_->session->state(); }
+void ServerContext::leaveOutOfStats() const { call_->session->leaveOutOfStats(); }
 void ServerContext::setSessionState(std::shared_ptr<void> state) const { call_->session->setState(std::move(state)); }
 
 void StreamWriter::setTrailer(const uint8_t* message, size_t size) {
