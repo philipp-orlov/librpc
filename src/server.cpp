@@ -250,6 +250,7 @@ struct EndpointImpl {
     std::atomic<uint64_t> calls{0};
     std::atomic<uint64_t> failed{0};
     std::atomic<uint64_t> rejected{0};
+    std::atomic<uint64_t> bytesIn[2]{}, bytesOut[2]{};  // the bytes of the frames: [0] WebSocket, [1] local
     std::atomic<uint64_t> blobsShared{0};
     std::shared_ptr<TakenPool> taken = std::make_shared<TakenPool>();
     std::atomic<uint64_t>& blobsInline = taken->blobsInline;
@@ -377,6 +378,7 @@ public:
     bool closed() const { return closed_.load(std::memory_order_acquire); }
     void needsPrincipal(bool v) { needsPrincipal_ = v; }
     void setAuthenticated(bool v) { authenticatedByHandshake_ = v; }
+    void setLocal(bool v) { local_ = v; }
 
     std::shared_ptr<void> state() const {
         std::lock_guard<std::mutex> lock(mu_);
@@ -387,11 +389,20 @@ public:
         state_ = std::move(state);
     }
 
+    // Sends one frame on the link and counts its bytes (Endpoint::Stats).
+    bool sendFrame(const uint8_t* envelope, size_t envelopeSize, const uint8_t* body, size_t bodySize) {
+        if (!link_->send(envelope, envelopeSize, body, bodySize))
+            return false;
+        ep_.bytesOut[local_].fetch_add(envelopeSize + bodySize, std::memory_order_relaxed);
+        return true;
+    }
+
     // ---- frames in (the transport's reading thread) ----
 
     // `onReader`: the calling thread belongs to this connection alone (a local connection's reader), so a short
     // handler may run on it.
     void onFrame(Block frameBuffer, size_t size, bool onReader) {
+        ep_.bytesIn[local_].fetch_add(size, std::memory_order_relaxed);
         Frame frame;
         if (!parseFrame(frameBuffer.data(), size, frame))
             return fail(1002, "malformed frame");
@@ -412,7 +423,7 @@ public:
                 e.setId(env.id());
                 e.setKind(wire::Kind::Pong);
             });
-            link_->send(reply.first, reply.second, nullptr, 0);
+            sendFrame(reply.first, reply.second, nullptr, 0);
             return;
         }
         case wire::Kind::Goodbye: return onGoodbye();
@@ -457,7 +468,7 @@ public:
 
     void sendClosing() {
         const auto env = envelope([](wire::Envelope::Builder& e) { e.setKind(wire::Kind::Closing); });
-        link_->send(env.first, env.second, nullptr, 0);
+        sendFrame(env.first, env.second, nullptr, 0);
     }
 
     void cancelAll() {
@@ -506,7 +517,7 @@ public:
                             status = Status(Code::ResourceExhausted, "response exceeds the maximum message size");
                         } else {
                             // A response is the End frame with the message behind it: one send, one copy.
-                            link_->send(env.first, env.second, sealed.first, sealed.second);
+                            sendFrame(env.first, env.second, sealed.first, sealed.second);
                             call->responseBytes = sealed.second;
                             sentResponse = true;
                         }
@@ -529,7 +540,7 @@ public:
                             e.setKind(wire::Kind::End);
                         });
                         if (env.second + call->trailerSize <= maxFrame_) {
-                            link_->send(env.first, env.second, call->trailer.data(), call->trailerSize);
+                            sendFrame(env.first, env.second, call->trailer.data(), call->trailerSize);
                             sentResponse = true;
                         } else {
                             status = Status(Code::ResourceExhausted, "trailer exceeds the maximum message size");
@@ -615,7 +626,7 @@ public:
             unacked_ += frameSize;
         }
         // `env` belongs to this thread's builder and nothing here has built another envelope since.
-        if (!link_->send(env.first, env.second, message, size))
+        if (!sendFrame(env.first, env.second, message, size))
             return false;
         call.responseBytes += size;
         return true;
@@ -673,7 +684,7 @@ private:
             if (arenaBytes)
                 e.setArena(arenaBytes);
         });
-        link_->send(welcome.first, welcome.second, nullptr, 0);
+        sendFrame(welcome.first, welcome.second, nullptr, 0);
     }
 
     // The client announced a shared area of `bytes`: takes it from the link and validates it. Returns the bytes
@@ -700,7 +711,7 @@ private:
             e.setCode(static_cast<uint16_t>(code));
             e.setMessage(message);
         });
-        link_->send(env.first, env.second, nullptr, 0);
+        sendFrame(env.first, env.second, nullptr, 0);
         link_->close(closeCode, message);
     }
 
@@ -822,7 +833,7 @@ private:
             e.setKind(wire::Kind::Credit);
             e.setCredit(bytes);
         });
-        link_->send(env.first, env.second, nullptr, 0);
+        sendFrame(env.first, env.second, nullptr, 0);
     }
 
     CallRef findCall(uint32_t id) {
@@ -960,7 +971,7 @@ public:
                 list.set(i, ref);
             }
         });
-        link_->send(env.first, env.second, nullptr, 0);
+        sendFrame(env.first, env.second, nullptr, 0);
     }
 
     // The handler's current item is finished with: its blobs go back to the client (batched).
@@ -1148,7 +1159,7 @@ private:
             if (status.detail())
                 e.setDetail(status.detail());
         });
-        link_->send(env.first, env.second, nullptr, 0);
+        sendFrame(env.first, env.second, nullptr, 0);
     }
 
     // A queued call whose session closed before it began.
@@ -1204,6 +1215,7 @@ private:
     const uint64_t id_;
     std::optional<Principal> principal_;
     bool authenticatedByHandshake_ = false;
+    bool local_ = false;  // a local link, else a WebSocket (Endpoint::Stats counts the bytes of each apart)
     bool needsPrincipal_ = false;
     Phase phase_ = Phase::AwaitHello;  // the reading thread only
     size_t maxFrame_ = 1 << 20;
@@ -1785,6 +1797,7 @@ void EndpointImpl::acceptLoop() {
                     auto link = std::make_shared<LocalServerLink>(*this, std::move(socket), std::move(channel), peerText);
 #endif
                     auto session = std::make_shared<Session>(*this, link, std::move(principal), id);
+                    session->setLocal(true);
                     session->setAuthenticated(known);
                     session->needsPrincipal(options.requireAuth_);
                     session->setLimits(std::min(maxMessage, localMaxMessage), window);
@@ -2030,6 +2043,10 @@ Endpoint::Stats Endpoint::stats() const {
     out.calls = impl_->calls.load();
     out.failed = impl_->failed.load();
     out.rejected = impl_->rejected.load();
+    out.webSocketBytesIn = impl_->bytesIn[0].load();
+    out.webSocketBytesOut = impl_->bytesOut[0].load();
+    out.localBytesIn = impl_->bytesIn[1].load();
+    out.localBytesOut = impl_->bytesOut[1].load();
     out.blobsShared = impl_->blobsShared.load();
     out.blobsInline = impl_->blobsInline.load();
     out.arenas = impl_->arenaAccount->arenas.load();

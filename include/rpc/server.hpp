@@ -588,6 +588,11 @@ public:
         uint64_t blobsInline = 0;   ///< shared fields a handler asked for that arrived inline (non-empty)
         uint64_t arenas = 0;        ///< shared areas mapped now
         uint64_t arenaBytes = 0;    ///< their total size
+        /// The bytes of the frames (envelope and body) received and sent, since the start: of the WebSocket
+        /// connections (without the WebSocket and TLS framing), and of the local connections (without the blobs of
+        /// shared areas).
+        uint64_t webSocketBytesIn = 0, webSocketBytesOut = 0;
+        uint64_t localBytesIn = 0, localBytesOut = 0;
     };
     Stats stats() const;
 
