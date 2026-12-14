@@ -20,7 +20,9 @@ SessionArena* SessionArena::adopt(bufs::Fd, uint64_t, const std::shared_ptr<Aren
     return nullptr;
 }
 
-SessionArena::~SessionArena() = default;
+SessionArena::~SessionArena() {
+    (void)registered_;  // no arena is adopted on this system
+}
 
 } // namespace rpc::detail
 
