@@ -265,6 +265,15 @@ public:
         return released ? 1 : 0;
     }
 
+    void Ignore(rpc::ServerContext& context, uint32_t millis, rpc::ValueReader<NaturalIgnoreItem, std::string_view>&,
+                rpc::Writer<std::string_view>& out) override {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(millis);
+        while (std::chrono::steady_clock::now() < until && !context.cancelled())
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (!context.cancelled())
+            out.write("ignored");
+    }
+
     std::atomic<int> hooksRun{0};
 };
 

@@ -77,6 +77,8 @@ rpc_service Natural {
     Fail(detail: uint): void;
     /// Blocks until the call is cancelled -- woken by ServerContext::onCancel, not by polling.
     Hang(): uint;
+    /// Sleeps `millis`, writes one line and returns without reading any of the caller's lines.
+    Ignore(millis: uint, lines: stream string): stream string;
 }
 
 /// A frame of raw bytes. `pixels` and `extra` are (shared): on a local socket they travel by reference.

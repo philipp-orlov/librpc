@@ -314,7 +314,10 @@ struct CallState {
     uint32_t id = 0;  // 0: the slot is free
     bool stream = false;
     bool ended = false;
-    bool waiting = false;  // a thread sleeps on cv (guarded by mu)
+    // Threads asleep on cv (waiting for an item or the End: next(), a unary call) and on sendCv (waiting for credit:
+    // send()). A bidirectional call can have one of each at once, so they are counted apart and woken apart.
+    uint16_t readers = 0;
+    uint16_t senders = 0;
     bool detached = false; // Client::notify: nobody waits; the End frees the slot
     bool sendClosed = false; // the caller finished its stream
     // Blocks of the shared area the request went out with: the server may read them until its End. A call the caller
@@ -325,6 +328,12 @@ struct CallState {
     Status status;
     Payload response;  // a unary call's response
     std::condition_variable cv;
+    std::condition_variable sendCv;
+
+    void wakeAll() {
+        cv.notify_all();
+        sendCv.notify_all();
+    }
 
     // The stream items not yet consumed: a ring that keeps its capacity.
     std::vector<Item> items;
@@ -429,7 +438,7 @@ struct ClientImpl {
             releaseLeases(slot.get());
             if (slot->abandoned)
                 freeSlot(slot.get());
-            slot->cv.notify_all();
+            slot->wakeAll();
         }
     }
 
@@ -540,7 +549,7 @@ struct ClientImpl {
                 return;
             needCancel = !state->ended;
             state->ended = true;
-            state->cv.notify_all();
+            state->wakeAll();
             dropped = release(state);
         }
         if (dropped)
@@ -561,8 +570,10 @@ struct ClientImpl {
     // Waits, with `lock` (mu) held, until ready() or `deadline`; false on timeout. With a reader thread this is a
     // condition-variable wait. Without one (local), a waiter that finds nobody reading becomes the reader: it
     // takes frames from the link and dispatches them (to itself or to the other waiters) until its own is done.
+    // `sending`: the caller waits for credit (sendCv), not for an item or the End (cv).
     template <class Ready>
-    bool wait(std::unique_lock<std::mutex>& lock, CallState* state, Ready ready, Clock::time_point deadline) {
+    bool wait(std::unique_lock<std::mutex>& lock, CallState* state, Ready ready, Clock::time_point deadline,
+              bool sending = false) {
         while (!ready()) {
             if (deadline != Clock::time_point::max() && Clock::now() >= deadline) {
                 handoff();
@@ -576,12 +587,14 @@ struct ClientImpl {
                 pumping = false;
                 continue;
             }
-            state->waiting = true;
+            std::condition_variable& cv = sending ? state->sendCv : state->cv;
+            uint16_t& sleeping = sending ? state->senders : state->readers;
+            ++sleeping;
             if (deadline == Clock::time_point::max())
-                state->cv.wait(lock);
+                cv.wait(lock);
             else
-                state->cv.wait_until(lock, deadline);
-            state->waiting = false;
+                cv.wait_until(lock, deadline);
+            --sleeping;
         }
         handoff();
         return true;
@@ -592,8 +605,12 @@ struct ClientImpl {
         if (!leaderMode || pumping)
             return;
         for (auto& slot : slots) {
-            if (slot->waiting) {
+            if (slot->readers) {
                 slot->cv.notify_one();
+                return;
+            }
+            if (slot->senders) {
+                slot->sendCv.notify_one();
                 return;
             }
         }
@@ -697,7 +714,7 @@ struct ClientImpl {
                 CallState* s = find(id);
                 return !s || s->ended || closed || sendUnacked == 0 || sendUnacked + frameBytes <= window;
             };
-            wait(lock, state, ready, Clock::time_point::max());
+            wait(lock, state, ready, Clock::time_point::max(), true);
             state = find(id);
             if (!state || state->ended || closed)
                 return false;
@@ -832,15 +849,15 @@ struct ClientImpl {
             if (env.code() != 0 || env.message().size())
                 state->status = Status(static_cast<Code>(env.code()), std::string(env.message()), env.detail());
             state->ended = true;
-            state->cv.notify_one();
+            state->wakeAll();  // a bidirectional call may have a reader and a sender asleep
             return;
         }
         case wire::Kind::Credit: {  // the server consumed some of the items our caller streamed up
             std::lock_guard<std::mutex> lock(mu);
             sendUnacked -= std::min<uint64_t>(sendUnacked, env.credit());
             for (auto& slot : slots)
-                if (slot->waiting)
-                    slot->cv.notify_all();
+                if (slot->senders)
+                    slot->sendCv.notify_all();
             return;
         }
         case wire::Kind::Closing: {
@@ -859,7 +876,14 @@ struct ClientImpl {
         }
     }
 
-    CallState* start(uint32_t method, const uint8_t* request, size_t size, const CallOptions& callOptions, bool stream,
+    // A call that went out: its slot, and its id as allocated. The id is what identifies the call from here on: once
+    // mu is released, a cancel from another thread may free the slot and a new call may take it with another id.
+    struct Started {
+        CallState* state;
+        uint32_t id;
+    };
+
+    Started start(uint32_t method, const uint8_t* request, size_t size, const CallOptions& callOptions, bool stream,
                      bool detached = false, Share* shares = nullptr, size_t shareCount = 0) {
         if (!size || bufs::typeOf(request, size) == 0 || (reinterpret_cast<uintptr_t>(request) & 7) != 0)
             throw Error(Code::InvalidArgument, "request is not a finished, 8-aligned message");
@@ -906,6 +930,8 @@ struct ClientImpl {
                 throw Error(Code::ResourceExhausted, "request exceeds the server's maximum message size");
             {
                 std::lock_guard<std::mutex> lock(mu);
+                if (find(id) != state)  // cancelled (Client::cancelAll) while the request was being built
+                    throw Error(Code::Cancelled, "cancelled");
                 for (size_t i = 0; i < shareCount; ++i) {
                     offsets[i] = shares[i].buffer.markSent();
                     state->leases[i] = offsets[i];
@@ -935,7 +961,7 @@ struct ClientImpl {
             cancelCall(id, false);
             throw;
         }
-        return state;
+        return {state, id};
     }
 };
 
@@ -1067,8 +1093,9 @@ Payload Client::call(uint32_t method, const uint8_t* request, size_t size, const
     if (!impl_)
         throw Error(Code::FailedPrecondition, "client is not connected");
     const auto deadline = options.timeout.count() > 0 ? Clock::now() + options.timeout : Clock::time_point::max();
-    detail::CallState* state = impl_->start(method, request, size, options, false, false, shares, shareCount);
-    const uint32_t id = state->id;
+    const auto started = impl_->start(method, request, size, options, false, false, shares, shareCount);
+    detail::CallState* state = started.state;
+    const uint32_t id = started.id;
     std::unique_lock<std::mutex> lock(impl_->mu);
     const auto ready = [&] { return state->id != id || state->ended; };
     if (!impl_->wait(lock, state, ready, deadline)) {
@@ -1105,8 +1132,8 @@ RawStream Client::openStream(uint32_t method, const uint8_t* request, size_t siz
     if (!impl_)
         throw Error(Code::FailedPrecondition, "client is not connected");
     const auto deadline = options.timeout.count() > 0 ? Clock::now() + options.timeout : Clock::time_point::max();
-    detail::CallState* state = impl_->start(method, request, size, options, true, false, shares, shareCount);
-    return RawStream(impl_, state->id, deadline);
+    const auto started = impl_->start(method, request, size, options, true, false, shares, shareCount);
+    return RawStream(impl_, started.id, deadline);
 }
 
 // --- shared blobs ---------------------------------------------------------------------------------------------
@@ -1189,35 +1216,40 @@ void SharedBuffer::reset() noexcept {
 
 RawStream::~RawStream() { cancel(); }
 
+// impl_ is set once and kept until the handle is destroyed or assigned: send() on one thread and next() or cancel() on
+// another only read it. The end of the call is the id going to 0.
 RawStream::RawStream(RawStream&& other) noexcept
-    : impl_(std::move(other.impl_)), id_(std::exchange(other.id_, 0)), deadline_(other.deadline_) {}
+    : impl_(std::move(other.impl_)), id_(other.id_.exchange(0, std::memory_order_acq_rel)),
+      trailer_(std::move(other.trailer_)), deadline_(other.deadline_) {}
 
 RawStream& RawStream::operator=(RawStream&& other) noexcept {
     if (this != &other) {
         cancel();
         impl_ = std::move(other.impl_);
-        id_ = std::exchange(other.id_, 0);
+        id_.store(other.id_.exchange(0, std::memory_order_acq_rel), std::memory_order_release);
+        trailer_ = std::move(other.trailer_);
         deadline_ = other.deadline_;
     }
     return *this;
 }
 
 void RawStream::cancel() noexcept {
-    if (impl_ && id_)
-        impl_->cancelCall(id_);
-    impl_.reset();
-    id_ = 0;
+    const uint32_t id = id_.exchange(0, std::memory_order_acq_rel);
+    if (impl_ && id)
+        impl_->cancelCall(id);
 }
 
 bool RawStream::send(const uint8_t* message, size_t size, Share* shares, size_t shareCount) {
-    if (!impl_ || !id_)
+    const uint32_t id = id_.load(std::memory_order_acquire);
+    if (!impl_ || !id)
         return false;
-    return impl_->sendItem(id_, message, size, shares, shareCount);
+    return impl_->sendItem(id, message, size, shares, shareCount);  // false once that call is gone
 }
 
 void RawStream::closeSend() {
-    if (impl_ && id_)
-        impl_->sendEnd(id_);
+    const uint32_t id = id_.load(std::memory_order_acquire);
+    if (impl_ && id)
+        impl_->sendEnd(id);
 }
 
 Payload RawStream::finish() {
@@ -1229,17 +1261,16 @@ Payload RawStream::finish() {
 }
 
 bool RawStream::next(Payload& item) {
-    if (!impl_ || !id_)
+    const uint32_t id = id_.load(std::memory_order_acquire);
+    if (!impl_ || !id)
         return false;
     std::unique_lock<std::mutex> lock(impl_->mu);
-    detail::CallState* state = impl_->find(id_);
+    detail::CallState* state = impl_->find(id);
     if (!state) {
         lock.unlock();
-        impl_.reset();
-        id_ = 0;
+        id_.store(0, std::memory_order_release);
         throw Error(Code::Cancelled, "cancelled");
     }
-    const uint32_t id = id_;
     const auto ready = [&] { return state->id != id || state->hasItems() || state->ended; };
     if (!impl_->wait(lock, state, ready, deadline_)) {
         lock.unlock();
@@ -1259,9 +1290,8 @@ bool RawStream::next(Payload& item) {
         trailer_ = std::move(state->response);  // the closing message of the stream, if its method has one
         impl_->release(state);
     }
+    id_.store(0, std::memory_order_release);
     lock.unlock();
-    impl_.reset();
-    id_ = 0;
     if (!status.isOk())
         throw Error(std::move(status));
     return false;

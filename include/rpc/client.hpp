@@ -14,6 +14,7 @@
 // rpc::Error(Code::Unavailable); the Client does not reconnect by itself -- connect a new one.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -99,7 +100,8 @@ struct CallOptions {
     std::chrono::milliseconds timeout{0};
 };
 
-/// One stream of responses, untyped. Destroying it before the end cancels the call.
+/// One stream of responses, untyped. Destroying it before the end cancels the call. The handle holds its connection's
+/// state until it is destroyed or assigned.
 class RawStream {
 public:
     RawStream() = default;
@@ -126,7 +128,7 @@ public:
     /// rpc::Error if the call failed. Items the server sent meanwhile (bidirectional calls) are dropped.
     Payload finish();
     /// This call's id, for Client::cancel from another thread.
-    uint32_t id() const noexcept { return id_; }
+    uint32_t id() const noexcept { return id_.load(std::memory_order_acquire); }
     /// The closing message of a stream whose method has a trailer; empty until next() has returned false.
     const Payload& trailerPayload() const noexcept { return trailer_; }
 
@@ -135,8 +137,8 @@ private:
     RawStream(std::shared_ptr<detail::ClientImpl> impl, uint32_t id, std::chrono::steady_clock::time_point deadline)
         : impl_(std::move(impl)), id_(id), deadline_(deadline) {}
 
-    std::shared_ptr<detail::ClientImpl> impl_;
-    uint32_t id_ = 0;
+    std::shared_ptr<detail::ClientImpl> impl_;  // fixed while the handle may be used from two threads
+    std::atomic<uint32_t> id_{0};                // 0 once the call is over
     Payload trailer_;
     std::chrono::steady_clock::time_point deadline_ = std::chrono::steady_clock::time_point::max();
 };

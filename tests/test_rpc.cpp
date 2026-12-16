@@ -1773,6 +1773,98 @@ int blobChild(const char* path) {
 
 } // namespace
 
+// A bidirectional call with a writer blocked on credit (the server reads nothing) and a reader waiting for an item, on
+// two threads: the server's one item and its End reach the reader, and the End releases the writer.
+void testDuplexEndReleasesReaderAndWriter() {
+    std::puts("duplex: the End releases a reader and a writer waiting for credit");
+    TestServer server(rpc::EndpointOptions().window(16 * 1024));
+    test::NaturalClient natural(server.connect());
+    const std::string pad(4000, 'x');
+    for (int round = 0; round < 5; ++round) {
+        rpc::CallOptions options;
+        options.timeout = 20s;  // a reader left asleep would end here, with DeadlineExceeded
+        auto call = natural.Ignore(150, options);
+        std::atomic<int> written{0};
+        std::thread writer([&] {
+            while (call.write([&](test::NaturalIgnoreItem::Builder& b) { b.setItem(pad); }))
+                ++written;
+        });
+        const auto start = std::chrono::steady_clock::now();
+        int items = 0;
+        bool ended = false;
+        try {
+            while (call.next())
+                ++items;
+            ended = true;
+        } catch (const rpc::Error&) {
+        }
+        writer.join();
+        CHECK(ended);
+        CHECK(items == 1);
+        CHECK(written.load() > 0);
+        CHECK(std::chrono::steady_clock::now() - start < 10s);
+    }
+    // The deadline passes while the writer waits for credit: the reader's timeout ends the call and releases it.
+    for (int round = 0; round < 5; ++round) {
+        rpc::CallOptions options;
+        options.timeout = 100ms;
+        auto call = natural.Ignore(5000, options);
+        std::thread writer([&] {
+            while (call.write([&](test::NaturalIgnoreItem::Builder& b) { b.setItem(pad); })) {
+            }
+        });
+        CHECK(throwsCode(rpc::Code::DeadlineExceeded, [&] {
+            while (call.next()) {
+            }
+        }));
+        writer.join();
+        CHECK(call.id() == 0);
+    }
+    CHECK(natural.Flip(false));  // the connection is fine
+}
+
+// Client::cancelAll while a call is between taking its slot and sending its request: the slot may go to a new call at
+// once, and the first call must neither read the new call's id nor take its reply.
+void testCancelAllWhileCallsStart() {
+    std::puts("cancelAll while calls start");
+    TestServer server;
+    rpc::Client client = server.connect();
+    CalcClient calc(client);
+    std::atomic<bool> stop{false};
+    std::thread canceller([&] {
+        while (!stop) {
+            client.cancelAll();
+            std::this_thread::yield();
+        }
+    });
+    int wrong = 0, answered = 0, cancelled = 0;
+    std::vector<std::thread> callers;
+    std::mutex mutex;
+    for (int t = 0; t < 3; ++t)
+        callers.emplace_back([&, t] {
+            for (int i = 0; i < 300; ++i) {
+                const int a = t * 1000 + i;
+                try {
+                    const auto sum = calc.Add(a, 1);
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ++answered;
+                    wrong += sum != a + 1;
+                } catch (const rpc::Error& error) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ++cancelled;
+                    wrong += error.code() != rpc::Code::Cancelled;
+                }
+            }
+        });
+    for (auto& t : callers)
+        t.join();
+    stop = true;
+    canceller.join();
+    CHECK(wrong == 0);
+    CHECK(answered + cancelled == 900);
+    CHECK(calc.Add(2, 3) == 5);
+}
+
 void runAll() {
     testUnary();
     testBadRequests();
@@ -1788,6 +1880,8 @@ void runAll() {
     testStall();
     testShutdown();
     testBlobsRoundTrip();
+    testDuplexEndReleasesReaderAndWriter();
+    testCancelAllWhileCallsStart();
 }
 
 
