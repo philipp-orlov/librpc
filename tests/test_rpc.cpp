@@ -894,6 +894,80 @@ void testOtherProcess(const char* serverBinary) {
     ::unlink(path.c_str());
 }
 
+// A connected socket pair (Endpoint::serveSocket, Client::connectSocket): no socket file. The client end can go to a
+// process that has nothing else, as the sandboxed helper of an application.
+void testConnectedSocket(const char* self) {
+    std::puts("a connected socket pair");
+    std::atomic<int> seenUid{-1};
+    std::atomic<bool> seenLocal{false};
+    rpc::EndpointOptions options;
+    options.authorize([&](const rpc::Handshake& handshake) -> rpc::EndpointOptions::AuthorizeResult {
+        seenLocal = handshake.local;
+        seenUid = handshake.uid;
+        return 0;
+    });
+    CalcImpl calc;
+    rpc::Endpoint endpoint(std::move(options));
+    endpoint.add(calc);
+    int fds[2] = {-1, -1};
+    CHECK(rpc::localSocketPair(fds));
+    endpoint.serveSocket(fds[0]);
+    {
+        rpc::Client client = rpc::Client::connectSocket(fds[1]);
+        CHECK(CalcClient(client).Add(20, 22) == 42);
+        CHECK(seenLocal && seenUid == static_cast<int>(::getuid()));
+        CHECK(endpoint.stats().sessions == 1);
+    }
+    for (int i = 0; i < 100 && endpoint.stats().sessions != 0; ++i)
+        std::this_thread::sleep_for(20ms);
+    CHECK(endpoint.stats().sessions == 0);
+
+    // The client end in another process, as its descriptor 3.
+    int pair[2] = {-1, -1};
+    CHECK(rpc::localSocketPair(pair));
+    endpoint.serveSocket(pair[0]);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, pair[1], 3);
+    char* argv[] = {const_cast<char*>(self), const_cast<char*>("--socket-child"), nullptr};
+    pid_t pid = 0;
+    const int spawned = ::posix_spawn(&pid, self, &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(pair[1]);
+    CHECK(spawned == 0);
+    if (spawned == 0) {
+        int status = -1;
+        ::waitpid(pid, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+
+    // A socket that is not a pair end: the client fails, it does not hang.
+    int none[2] = {-1, -1};
+    CHECK(rpc::localSocketPair(none));
+    ::close(none[0]);
+    CHECK(throwsCode(rpc::Code::Unavailable, [&] { rpc::Client::connectSocket(none[1]); }));
+
+    // After shutdown: the end closes, and the client fails.
+    endpoint.shutdown();
+    int late[2] = {-1, -1};
+    CHECK(rpc::localSocketPair(late));
+    endpoint.serveSocket(late[0]);
+    CHECK(throwsCode(rpc::Code::Unavailable, [&] { rpc::Client::connectSocket(late[1]); }));
+}
+
+// The child of testConnectedSocket: descriptor 3 is its connection.
+int socketChild() {
+    try {
+        rpc::Client client = rpc::Client::connectSocket(3);
+        CalcClient calc(client);
+        const std::string big(300 * 1024, 'q');
+        return calc.Add(40, 2) == 42 && calc.Echo(big)->result() == big ? 0 : 1;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "socket child: %s\n", error.what());
+        return 2;
+    }
+}
+
 class CountingCalc : public CalcImpl {
 public:
     // Returns how many calls this session has made: state kept per connection.
@@ -1934,6 +2008,8 @@ void testDuplicateCallId() {
 int main(int argc, char** argv) {
     if (argc > 2 && std::strcmp(argv[1], "--blob-child") == 0)
         return blobChild(argv[2]);
+    if (argc > 1 && std::strcmp(argv[1], "--socket-child") == 0)
+        return socketChild();
     for (const bool local : {false, true}) {
         g_local = local;
         std::printf("== over %s ==\n", local ? "a local socket" : "a WebSocket");
@@ -1941,6 +2017,7 @@ int main(int argc, char** argv) {
     }
     g_local = false;
     testLocalSocket();
+    testConnectedSocket(argv[0]);
     testSessionFeatures();
     testBlobsInline();
     testBlobsExhaustion();

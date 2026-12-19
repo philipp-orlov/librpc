@@ -552,6 +552,13 @@ struct LocalOptions {
     unsigned mode = 0600;
 };
 
+#if !defined(_WIN32)
+/// A connected pair of local sockets, for Endpoint::serveSocket (fds[0]) and Client::connectSocket (fds[1]), of the kind
+/// that the local transport of the platform uses. Both ends are close-on-exec: give fds[1] to a child process with dup2
+/// (posix_spawn_file_actions_adddup2), which clears the flag on the copy. False, with errno, when it fails.
+bool localSocketPair(int fds[2]) noexcept;
+#endif
+
 /// The RPC route of an http::Server, and/or a local socket.
 class Endpoint {
 public:
@@ -574,6 +581,15 @@ public:
     /// per direction. The kernel tells the authorize hook who the peer is (Handshake::pid/uid/gid). Works
     /// without an http::Server. Call before serving; may be combined with attach().
     Endpoint& listenLocal(const std::string& path, LocalOptions options = {});
+
+#if !defined(_WIN32)
+    /// Serves one client on a connected local socket (fds[0] of rpc::localSocketPair), with no socket file: the same
+    /// handshake and transport as listenLocal. The client calls Client::connectSocket on the other end, in this process
+    /// or in one that got the end from it. The endpoint owns `fd` from here; after shutdown() it closes it at once.
+    /// Handshake::path is empty; the kernel's identity of the peer is in Handshake::pid/uid/gid as for listenLocal.
+    /// Call it any number of times, with or without listenLocal. (Not on Windows: it has no socket pairs.)
+    Endpoint& serveSocket(int fd);
+#endif
 
     /// Stops taking calls (new ones end Unavailable), tells the clients, lets running calls finish for up to
     /// `grace`, cancels the rest, closes the sessions and joins the workers. Call it while the http::Server

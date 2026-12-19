@@ -140,6 +140,9 @@ Hello{arena} / Welcome{arena} / Call / ...: frames written to the rings, read fr
 the socket stays open: a hang-up means the peer died
 ```
 
+* **A connected pair.** `Endpoint::serveSocket(fd)` and `Client::connectSocket(fd)` run the same handshake on the two ends of
+  `rpc::localSocketPair` (SOCK_SEQPACKET here, a stream on macOS), with no socket file: for a helper process that gets its end
+  as a descriptor and may open nothing (a sandbox). `Handshake::path` is empty. Not on Windows, which has no socket pairs.
 * **Rings.** libbufs's SPSC byte rings in anonymous, sealed shared memory. A frame is written into a reserved slot
   (`memcpy` of envelope and payload, then one release store), read by the other side, copied out into a pooled block
   and popped. Copying out is deliberate: the peer is another process and may change bytes under a reader, so the frame is

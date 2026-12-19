@@ -103,9 +103,12 @@ private:
 // and no shared area; the handshake is the same IpcHello, without a channel.
 class LocalClientLink final : public ClientLink {
 public:
-    LocalClientLink(const std::string& path, const ClientOptions& options) : memory_(options.inboundMemory) {
+    LocalClientLink(const std::string& path, const ClientOptions& options) : LocalClientLink(connectTo(path, options), path, options) {}
+
+    /// On a connected socket; `path` names it in the errors.
+    LocalClientLink(StreamSocket socket, const std::string& path, const ClientOptions& options) : memory_(options.inboundMemory) {
         try {
-            socket_ = StreamSocket::connect(path, static_cast<int>(options.connectTimeout.count()));
+            socket_ = std::move(socket);
             IpcHello hello;
             // Blocks until the server's handshake arrives; a server that never sends it is a dead one.
             if (!socket_.receiveExactly(&hello, sizeof hello, static_cast<int>(options.connectTimeout.count())))
@@ -175,6 +178,14 @@ public:
     size_t maxFrame() const noexcept override { return maxFrame_; }
 
 private:
+    static StreamSocket connectTo(const std::string& path, const ClientOptions& options) {
+        try {
+            return StreamSocket::connect(path, static_cast<int>(options.connectTimeout.count()));
+        } catch (const std::exception& error) {
+            throw Error(Code::Unavailable, std::string("cannot connect to ") + path + ": " + error.what());
+        }
+    }
+
     StreamSocket socket_;
     FrameReader reader_;
     std::vector<uint8_t> data_;     // the reading thread's
@@ -189,10 +200,13 @@ private:
 
 class LocalClientLink final : public ClientLink {
 public:
-    LocalClientLink(const std::string& path, const ClientOptions& options)
+    LocalClientLink(const std::string& path, const ClientOptions& options) : LocalClientLink(connectTo(path), path, options) {}
+
+    /// On a connected socket; `path` names it in the errors.
+    LocalClientLink(bufs::local::Socket socket, const std::string& path, const ClientOptions& options)
         : spin_(std::chrono::duration_cast<std::chrono::nanoseconds>(options.ipcSpin)), memory_(options.inboundMemory) {
         try {
-            socket_ = bufs::local::Socket::connect(path);
+            socket_ = std::move(socket);
             IpcHello hello;
             bufs::local::ReceivedFds fds;
             // Blocks until the server's handshake arrives; a server that never sends it is a dead one.
@@ -285,6 +299,15 @@ public:
     }
 
 private:
+    static bufs::local::Socket connectTo(const std::string& path) {
+        try {
+            return bufs::local::Socket::connect(path);
+        } catch (const std::system_error& error) {
+            throw Error(error.code() == std::errc::permission_denied ? Code::PermissionDenied : Code::Unavailable,
+                        std::string("cannot connect to ") + path + ": " + error.what());
+        }
+    }
+
     bool peerGone() {
         pollfd p{socket_.fd(), POLLRDHUP, 0};
         return ::poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLRDHUP));
@@ -978,6 +1001,26 @@ Client Client::connect(std::string_view url, const ClientOptions& options) {
         impl->link = std::make_unique<detail::LocalClientLink>(std::string(url.substr(url.find("://") + 3)), options);
     else
         impl->link = std::make_unique<detail::WebSocketClientLink>(url, options, options.maxMessage);
+    return open(std::move(impl), local);
+}
+
+#if !defined(_WIN32)
+Client Client::connectSocket(int fd, const ClientOptions& options) {
+    auto impl = std::make_shared<detail::ClientImpl>();
+    impl->options = options;
+    impl->window = options.window;
+    const std::string name = "the socket " + std::to_string(fd);
+#if defined(__APPLE__)
+    impl->link = std::make_unique<detail::LocalClientLink>(detail::StreamSocket::adopt(fd), name, options);
+#else
+    impl->link = std::make_unique<detail::LocalClientLink>(bufs::local::Socket(bufs::Fd(fd)), name, options);
+#endif
+    return open(std::move(impl), true);
+}
+#endif
+
+Client Client::open(std::shared_ptr<detail::ClientImpl> impl, bool local) {
+    const ClientOptions& options = impl->options;
     try {
         // A shared area for blobs: created and handed over before the Hello that announces it.
         std::shared_ptr<detail::ClientArena> arena;

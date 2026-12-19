@@ -62,6 +62,11 @@ public:
     static StreamSocket listen(const std::string& path, unsigned mode = 0666);
 #endif
 
+#if !defined(_WIN32)
+    /// A connected socket that this process got another way (an end of a socket pair): blocking, close-on-exec, no
+    /// SIGPIPE, as a connection from accept.
+    static StreamSocket adopt(int handle);
+#endif
     /// A new connection (blocking), or an empty socket when none waits.
     StreamSocket accept() const;
     /// Whether it can be read from without blocking (also true at the end of the stream), within `millis`.

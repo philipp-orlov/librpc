@@ -118,6 +118,14 @@ StreamSocket StreamSocket::listen(const std::string& path, unsigned mode) {
     return listener;
 }
 
+StreamSocket StreamSocket::adopt(int handle) {
+    if (handle < 0)
+        return StreamSocket();
+    prepare(handle);
+    setBlocking(handle, true);
+    return StreamSocket(handle);
+}
+
 StreamSocket StreamSocket::accept() const {
     const int handle = ::accept(handle_, nullptr, nullptr);
     if (handle < 0) {

@@ -315,6 +315,11 @@ public:
     /// Connects, says Hello and waits for the Welcome. Throws rpc::Error: Unavailable (cannot connect or
     /// handshake), Unauthenticated / PermissionDenied (refused), or the server's own status.
     static Client connect(std::string_view url, const ClientOptions& options = {});
+#if !defined(_WIN32)
+    /// The same on a connected local socket (fds[1] of rpc::localSocketPair, whose other end an Endpoint serves with
+    /// serveSocket), with no socket file. The client owns `fd` from here, also when it throws.
+    static Client connectSocket(int fd, const ClientOptions& options = {});
+#endif
 
     bool connected() const noexcept;
     explicit operator bool() const noexcept { return impl_ != nullptr; }
@@ -416,6 +421,9 @@ public:
     }
 
 private:
+    /// The handshake on the link of `impl`, after connect or connectSocket made it.
+    static Client open(std::shared_ptr<detail::ClientImpl> impl, bool local);
+
     std::shared_ptr<detail::ClientImpl> impl_;
 };
 

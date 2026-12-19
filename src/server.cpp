@@ -6,7 +6,9 @@
 #if defined(_WIN32)
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -343,6 +345,21 @@ struct EndpointImpl {
     void attach(http::Server& target, std::string pattern);
     void listenLocal(const std::string& path, LocalOptions localOptions);
     void acceptLoop();
+#if defined(_WIN32) || defined(__APPLE__)
+    using LocalSocket = StreamSocket;
+#else
+    using LocalSocket = bufs::local::Socket;
+#endif
+    /// The sizes of the local transport, once (listenLocal, serveSocket).
+    void prepareLocal();
+    std::once_flag localPrepared;
+    /// The handshake and the reader thread of a connection on `socket`; `path`: the socket file, or empty.
+    void serveLocal(LocalSocket socket, const std::string& path);
+    /// Joins the reader threads that have finished.
+    void reapLocal();
+#if !defined(_WIN32)
+    void serveSocket(int fd);
+#endif
     void shutdown(std::chrono::milliseconds grace);
 };
 
@@ -1703,13 +1720,7 @@ void EndpointImpl::listenLocal(const std::string& path, LocalOptions local) {
         throw std::logic_error("rpc: listenLocal() was already called");
     localOptions = local;
     localPath = path;
-    localMaxMessage = options.maxMessage_ ? options.maxMessage_ : (maxMessage ? maxMessage : (1 << 20));
-    if (!maxMessage)
-        maxMessage = localMaxMessage;
-    if (!window)
-        window = std::max<size_t>(options.window_, 1);
-    ringCapacity = ringCapacityFor(localMaxMessage);
-    ensurePool();
+    prepareLocal();
 #if defined(_WIN32)
     (void)local;  // the file's mode: who may connect is the peer check in authorize (Handshake::uid), and the folder's rights
     listener = StreamSocket::listen(path);
@@ -1740,114 +1751,149 @@ void EndpointImpl::acceptLoop() {
                 }
                 if (!socket)
                     break;
-                try {
-#if defined(_WIN32)
-                    // "The owner" is the peer's account or an elevated administrator: uid 0 for it, -1 for anyone else.
-                    const PeerIdentity identity = socket.peer();
-                    struct {
-                        uint32_t pid;
-                        int uid, gid;
-                    } peer{identity.pid, identity.owner ? 0 : -1, -1};
-#elif defined(__APPLE__)
-                    const PeerIdentity identity = socket.peer();
-                    struct {
-                        uint32_t pid;
-                        int uid, gid;
-                    } peer{identity.pid, identity.uid, identity.gid};
-#else
-                    const ucred peer = socket.peer();
-#endif
-                    IpcHello hello;
-                    hello.ringBytes = ringCapacity;
-                    hello.arenaMiB = static_cast<uint32_t>(std::min<uint64_t>((options.sharedArena_ + (1u << 20) - 1) >> 20, UINT32_MAX));
-                    std::optional<Principal> principal;
-                    unsigned refusal = 0;
-                    {
-                        std::lock_guard<std::mutex> lock(mutex);
-                        if (closing.load() || sessions.size() >= options.maxSessions_)
-                            refusal = 503;
-                    }
-                    const std::string peerText = "pid:" + std::to_string(peer.pid) + " uid:" + std::to_string(peer.uid);
-                    if (!refusal && options.authorize_) {
-                        Handshake handshake;
-                        handshake.path = localPath;
-                        handshake.remoteAddress = peerText;
-                        handshake.local = true;
-                        handshake.pid = static_cast<int>(peer.pid);
-                        handshake.uid = static_cast<int>(peer.uid);
-                        handshake.gid = static_cast<int>(peer.gid);
-                        handshake.header = [](std::string_view) -> std::string_view { return {}; };
-                        handshake.routeParam = handshake.header;
-                        EndpointOptions::AuthorizeResult result = options.authorize_(handshake);
-                        if (const int* status = std::get_if<int>(&result)) {
-                            if (*status != 0)
-                                refusal = static_cast<unsigned>(*status);
-                        } else {
-                            principal = std::move(std::get<Principal>(result));
-                        }
-                    }
-#if defined(_WIN32) || defined(__APPLE__)
-                    hello.arenaMiB = 0;  // no shared areas here
-                    if (refusal) {
-                        hello.status = refusal;
-                        socket.sendAll(&hello, sizeof hello);
-                        continue;
-                    }
-                    socket.sendAll(&hello, sizeof hello);
-                    const uint64_t id = nextSession.fetch_add(1);
-                    const bool known = principal.has_value();
-                    auto link = std::make_shared<LocalServerLink>(*this, std::move(socket), peerText);
-#else
-                    if (refusal) {
-                        hello.status = refusal;
-                        socket.send(&hello, sizeof hello);
-                        continue;
-                    }
-                    bufs::shm::Channel channel = bufs::shm::Channel::createAnonymous("librpc", ringCapacity);
-                    channel.prefault();   // no page faults when the rings first lap, flat RSS from the start
-                    const int fd = channel.fd();
-                    if (!socket.send(&hello, sizeof hello, &fd, 1))
-                        continue;
-                    const uint64_t id = nextSession.fetch_add(1);
-                    const bool known = principal.has_value();
-                    auto link = std::make_shared<LocalServerLink>(*this, std::move(socket), std::move(channel), peerText);
-#endif
-                    auto session = std::make_shared<Session>(*this, link, std::move(principal), id);
-                    session->setLocal(true);
-                    session->setAuthenticated(known);
-                    session->needsPrincipal(options.requireAuth_);
-                    session->setLimits(std::min(maxMessage, localMaxMessage), window);
-                    {
-                        std::lock_guard<std::mutex> lock(mutex);
-                        sessions.emplace(id, session);
-                    }
-                    sessionsTotal.fetch_add(1, std::memory_order_relaxed);
-                    auto connection = std::make_unique<LocalConnection>();
-                    connection->link = link;
-                    LocalConnection* raw = connection.get();
-                    raw->thread = std::thread([link, session, raw] {
-                        link->run(session);
-                        raw->done.store(true);
-                    });
-                    std::lock_guard<std::mutex> lock(localMutex);
-                    localConnections.push_back(std::move(connection));
-                } catch (const std::exception&) {
-                    // a client that vanished during the handshake
-                }
+                serveLocal(std::move(socket), localPath);
             }
         }
-        // Reap connections whose reader thread has finished.
-        std::lock_guard<std::mutex> lock(localMutex);
-        for (auto it = localConnections.begin(); it != localConnections.end();) {
-            if ((*it)->done.load()) {
-                (*it)->thread.join();
-                it = localConnections.erase(it);
+        reapLocal();
+    }
+}
+
+void EndpointImpl::prepareLocal() {
+    std::call_once(localPrepared, [this] {
+        localMaxMessage = options.maxMessage_ ? options.maxMessage_ : (maxMessage ? maxMessage : (1 << 20));
+        if (!maxMessage)
+            maxMessage = localMaxMessage;
+        if (!window)
+            window = std::max<size_t>(options.window_, 1);
+        ringCapacity = ringCapacityFor(localMaxMessage);
+        ensurePool();
+    });
+}
+
+void EndpointImpl::serveLocal(LocalSocket socket, const std::string& path) {
+    try {
+#if defined(_WIN32)
+        // "The owner" is the peer's account or an elevated administrator: uid 0 for it, -1 for anyone else.
+        const PeerIdentity identity = socket.peer();
+        struct {
+            uint32_t pid;
+            int uid, gid;
+        } peer{identity.pid, identity.owner ? 0 : -1, -1};
+#elif defined(__APPLE__)
+        const PeerIdentity identity = socket.peer();
+        struct {
+            uint32_t pid;
+            int uid, gid;
+        } peer{identity.pid, identity.uid, identity.gid};
+#else
+        const ucred peer = socket.peer();
+#endif
+        IpcHello hello;
+        hello.ringBytes = ringCapacity;
+        hello.arenaMiB = static_cast<uint32_t>(std::min<uint64_t>((options.sharedArena_ + (1u << 20) - 1) >> 20, UINT32_MAX));
+        std::optional<Principal> principal;
+        unsigned refusal = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closing.load() || sessions.size() >= options.maxSessions_)
+                refusal = 503;
+        }
+        const std::string peerText = "pid:" + std::to_string(peer.pid) + " uid:" + std::to_string(peer.uid);
+        if (!refusal && options.authorize_) {
+            Handshake handshake;
+            handshake.path = path;
+            handshake.remoteAddress = peerText;
+            handshake.local = true;
+            handshake.pid = static_cast<int>(peer.pid);
+            handshake.uid = static_cast<int>(peer.uid);
+            handshake.gid = static_cast<int>(peer.gid);
+            handshake.header = [](std::string_view) -> std::string_view { return {}; };
+            handshake.routeParam = handshake.header;
+            EndpointOptions::AuthorizeResult result = options.authorize_(handshake);
+            if (const int* status = std::get_if<int>(&result)) {
+                if (*status != 0)
+                    refusal = static_cast<unsigned>(*status);
             } else {
-                ++it;
+                principal = std::move(std::get<Principal>(result));
             }
+        }
+#if defined(_WIN32) || defined(__APPLE__)
+        hello.arenaMiB = 0;  // no shared areas here
+        if (refusal) {
+            hello.status = refusal;
+            socket.sendAll(&hello, sizeof hello);
+            return;
+        }
+        socket.sendAll(&hello, sizeof hello);
+        const uint64_t id = nextSession.fetch_add(1);
+        const bool known = principal.has_value();
+        auto link = std::make_shared<LocalServerLink>(*this, std::move(socket), peerText);
+#else
+        if (refusal) {
+            hello.status = refusal;
+            socket.send(&hello, sizeof hello);
+            return;
+        }
+        bufs::shm::Channel channel = bufs::shm::Channel::createAnonymous("librpc", ringCapacity);
+        channel.prefault();   // no page faults when the rings first lap, flat RSS from the start
+        const int fd = channel.fd();
+        if (!socket.send(&hello, sizeof hello, &fd, 1))
+            return;
+        const uint64_t id = nextSession.fetch_add(1);
+        const bool known = principal.has_value();
+        auto link = std::make_shared<LocalServerLink>(*this, std::move(socket), std::move(channel), peerText);
+#endif
+        auto session = std::make_shared<Session>(*this, link, std::move(principal), id);
+        session->setLocal(true);
+        session->setAuthenticated(known);
+        session->needsPrincipal(options.requireAuth_);
+        session->setLimits(std::min(maxMessage, localMaxMessage), window);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            sessions.emplace(id, session);
+        }
+        sessionsTotal.fetch_add(1, std::memory_order_relaxed);
+        auto connection = std::make_unique<LocalConnection>();
+        connection->link = link;
+        LocalConnection* raw = connection.get();
+        raw->thread = std::thread([link, session, raw] {
+            link->run(session);
+            raw->done.store(true);
+        });
+        std::lock_guard<std::mutex> lock(localMutex);
+        localConnections.push_back(std::move(connection));
+    } catch (const std::exception&) {
+        // a client that vanished during the handshake
+    }
+}
+
+void EndpointImpl::reapLocal() {
+    std::lock_guard<std::mutex> lock(localMutex);
+    for (auto it = localConnections.begin(); it != localConnections.end();) {
+        if ((*it)->done.load()) {
+            (*it)->thread.join();
+            it = localConnections.erase(it);
+        } else {
+            ++it;
         }
     }
 }
+
+#if !defined(_WIN32)
+void EndpointImpl::serveSocket(int fd) {
+#if defined(__APPLE__)
+    LocalSocket socket = StreamSocket::adopt(fd);
+#else
+    LocalSocket socket{bufs::Fd(fd)};
+#endif
+    if (closing.load())
+        return;  // (the socket closes here: the client sees the end)
+    prepareLocal();
+    serveLocal(std::move(socket), std::string());
+    reapLocal();
+}
+
+#endif
 
 void EndpointImpl::shutdown(std::chrono::milliseconds grace) {
     // A second caller (the destructor, say) waits for the first to finish rather than racing it.
@@ -2046,6 +2092,27 @@ Endpoint& Endpoint::listenLocal(const std::string& path, LocalOptions options) {
     impl_->listenLocal(path, options);
     return *this;
 }
+
+#if !defined(_WIN32)
+bool localSocketPair(int fds[2]) noexcept {
+#if defined(__APPLE__)
+    // The local transport of macOS is a stream (stream_socket.hpp); StreamSocket::adopt sets close-on-exec and SO_NOSIGPIPE.
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
+        return false;
+    ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    return true;
+#else
+    // The rings need a SOCK_SEQPACKET socket, as listenLocal has.
+    return ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds) == 0;
+#endif
+}
+
+Endpoint& Endpoint::serveSocket(int fd) {
+    impl_->serveSocket(fd);
+    return *this;
+}
+#endif
 
 void Endpoint::shutdown(std::chrono::milliseconds grace) { impl_->shutdown(grace); }
 
