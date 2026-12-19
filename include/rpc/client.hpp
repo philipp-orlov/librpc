@@ -330,6 +330,9 @@ public:
     /// From any thread: cancels every call in flight (their callers get Code::Cancelled; the server is told, and
     /// ServerContext::onCancel hooks run). The connection stays usable.
     void cancelAll() noexcept;
+    /// From any thread: cancels the one call `callId` (RawStream::id, ClientStream::id) the way cancelAll does. Nothing
+    /// happens when that call has ended.
+    void cancel(uint32_t callId) noexcept;
 
     /// A block of the connection's shared area (ClientOptions::sharedArenaBytes) to fill with bulk data and pass to a
     /// call, or, when the connection has no area or it is full, a pooled buffer that travels inline

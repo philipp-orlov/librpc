@@ -764,6 +764,23 @@ void testNatural() {
         CHECK(server.natural().hooksRun.load() == 1);
         CHECK(other.connected());  // the connection survives
         CHECK(test::NaturalClient(other).Flip(false) == true);
+        // Client::cancel ends that one call; the others of the connection go on
+        std::atomic<int> one{-1};
+        auto stream = CalcClient(other).Count(1, 1000, 1, 50);
+        CHECK(stream.next());
+        std::thread waiting([&] {
+            try {
+                while (stream.next()) {
+                }
+            } catch (const rpc::Error& error) {
+                one = static_cast<int>(error.code());
+            }
+        });
+        std::this_thread::sleep_for(100ms);
+        other.cancel(stream.id());
+        waiting.join();
+        CHECK(one == static_cast<int>(rpc::Code::Cancelled));
+        CHECK(test::NaturalClient(other).Flip(true) == false);
     }
 }
 

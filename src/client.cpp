@@ -1127,6 +1127,11 @@ void Client::cancelAll() noexcept {
         impl_->cancelCall(id);
 }
 
+void Client::cancel(uint32_t callId) noexcept {
+    if (impl_ && callId)
+        impl_->cancelCall(callId);
+}
+
 void Client::close() noexcept {
     if (impl_)
         impl_->close();

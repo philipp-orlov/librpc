@@ -111,6 +111,27 @@ void testCalls() {
         }
         running.closeSend();
 
+        // Client::cancel ends one call from another thread, while it waits for an item; the others go on
+        {
+            auto slow = client.Count(1, 1000, 1, 50);
+            CHECK(slow.next() && slow->n() == 1);
+            std::thread canceller([&] {
+                std::this_thread::sleep_for(100ms);
+                connection.cancel(slow.id());
+            });
+            int code = -1;
+            try {
+                while (slow.next()) {
+                }
+            } catch (const rpc::Error& error) {
+                code = static_cast<int>(error.code());
+            }
+            canceller.join();
+            CHECK(code == static_cast<int>(rpc::Code::Cancelled));
+            CHECK(client.Add(1, 2) == 3);
+            connection.cancel(0);  // (no call: nothing happens)
+        }
+
         // 4 MiB up in 64 KiB chunks: well past the window, in one direction
         const std::vector<uint8_t> chunk(64 * 1024, 7);
         auto upload = client.Upload("blob");
