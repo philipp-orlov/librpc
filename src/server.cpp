@@ -357,9 +357,7 @@ struct EndpointImpl {
     void serveLocal(LocalSocket socket, const std::string& path);
     /// Joins the reader threads that have finished.
     void reapLocal();
-#if !defined(_WIN32)
-    void serveSocket(int fd);
-#endif
+    void serveSocket(SocketHandle fd);
     void shutdown(std::chrono::milliseconds grace);
 };
 
@@ -1879,9 +1877,8 @@ void EndpointImpl::reapLocal() {
     }
 }
 
-#if !defined(_WIN32)
-void EndpointImpl::serveSocket(int fd) {
-#if defined(__APPLE__)
+void EndpointImpl::serveSocket(SocketHandle fd) {
+#if defined(__APPLE__) || defined(_WIN32)
     LocalSocket socket = StreamSocket::adopt(fd);
 #else
     LocalSocket socket{bufs::Fd(fd)};
@@ -1892,8 +1889,6 @@ void EndpointImpl::serveSocket(int fd) {
     serveLocal(std::move(socket), std::string());
     reapLocal();
 }
-
-#endif
 
 void EndpointImpl::shutdown(std::chrono::milliseconds grace) {
     // A second caller (the destructor, say) waits for the first to finish rather than racing it.
@@ -2093,9 +2088,10 @@ Endpoint& Endpoint::listenLocal(const std::string& path, LocalOptions options) {
     return *this;
 }
 
-#if !defined(_WIN32)
-bool localSocketPair(int fds[2]) noexcept {
-#if defined(__APPLE__)
+bool localSocketPair(SocketHandle fds[2]) noexcept {
+#if defined(_WIN32)
+    return detail::StreamSocket::pair(fds);
+#elif defined(__APPLE__)
     // The local transport of macOS is a stream (stream_socket.hpp); StreamSocket::adopt sets close-on-exec and SO_NOSIGPIPE.
     if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0)
         return false;
@@ -2108,11 +2104,10 @@ bool localSocketPair(int fds[2]) noexcept {
 #endif
 }
 
-Endpoint& Endpoint::serveSocket(int fd) {
+Endpoint& Endpoint::serveSocket(SocketHandle fd) {
     impl_->serveSocket(fd);
     return *this;
 }
-#endif
 
 void Endpoint::shutdown(std::chrono::milliseconds grace) { impl_->shutdown(grace); }
 

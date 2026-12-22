@@ -24,6 +24,13 @@
 
 namespace rpc {
 
+/// A connected local socket (rpc::localSocketPair): a descriptor, or the SOCKET of Windows.
+#if defined(_WIN32)
+using SocketHandle = uintptr_t;
+#else
+using SocketHandle = int;
+#endif
+
 namespace detail {
 class ClientArena;
 struct ClientImpl;

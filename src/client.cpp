@@ -1005,20 +1005,18 @@ Client Client::connect(std::string_view url, const ClientOptions& options) {
     return open(std::move(impl), local);
 }
 
-#if !defined(_WIN32)
-Client Client::connectSocket(int fd, const ClientOptions& options) {
+Client Client::connectSocket(SocketHandle fd, const ClientOptions& options) {
     auto impl = std::make_shared<detail::ClientImpl>();
     impl->options = options;
     impl->window = options.window;
     const std::string name = "the socket " + std::to_string(fd);
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     impl->link = std::make_unique<detail::LocalClientLink>(detail::StreamSocket::adopt(fd), name, options);
 #else
     impl->link = std::make_unique<detail::LocalClientLink>(bufs::local::Socket(bufs::Fd(fd)), name, options);
 #endif
     return open(std::move(impl), true);
 }
-#endif
 
 Client Client::open(std::shared_ptr<detail::ClientImpl> impl, bool local) {
     const ClientOptions& options = impl->options;

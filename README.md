@@ -276,7 +276,8 @@ wake-ups otherwise, after a short spin), one copy per direction, and nothing to 
 socket stays open so each side learns at once when the other process dies; the server also learns who the peer is
 (`Handshake::pid/uid/gid`, from the kernel) for its `authorize` hook, and the socket file is `0600` by default.
 With no socket file at all, `rpc::localSocketPair` makes a connected pair: `Endpoint::serveSocket` serves one end and
-`Client::connectSocket` uses the other, in this process or in a child that got it as a descriptor (not on Windows).
+`Client::connectSocket` uses the other, in this process or in a child that got it as a descriptor (on Windows, an inherited
+handle).
 
 **On Windows** the same URLs and the same `listenLocal` work, over a different carrier: the frames travel length-prefixed on the
 AF_UNIX socket itself (`src/stream_socket.*`), because Windows has no sealed anonymous shared memory, no descriptor passing and no

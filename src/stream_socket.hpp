@@ -62,10 +62,13 @@ public:
     static StreamSocket listen(const std::string& path, unsigned mode = 0666);
 #endif
 
-#if !defined(_WIN32)
     /// A connected socket that this process got another way (an end of a socket pair): blocking, close-on-exec, no
     /// SIGPIPE, as a connection from accept.
-    static StreamSocket adopt(int handle);
+    static StreamSocket adopt(sys::socket_t handle);
+#if defined(_WIN32)
+    /// Two connected sockets, which are not inherited: Windows has no socketpair, so they meet at a socket file with a
+    /// random name that goes at once. False, with WSAGetLastError, when it fails.
+    static bool pair(uintptr_t handles[2]) noexcept;
 #endif
     /// A new connection (blocking), or an empty socket when none waits.
     StreamSocket accept() const;

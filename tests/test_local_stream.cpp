@@ -316,7 +316,57 @@ void testNotALibrpcSocket() {
 
 } // namespace
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+void closeEnd(rpc::SocketHandle fd) { sys::closeSocket(fd); }
+
+/// Runs `self --socket-child <handle>` with `fd` as its only inherited handle but the output; its exit code, or -1.
+int runSocketChild(const char* self, rpc::SocketHandle fd) {
+    HANDLE handles[] = {reinterpret_cast<HANDLE>(fd)};
+    ::SetHandleInformation(handles[0], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    SIZE_T size = 0;
+    ::InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> list(size);
+    STARTUPINFOEXA startup{};
+    startup.StartupInfo.cb = sizeof startup;
+    startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(list.data());
+    ::InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size);
+    ::UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof handles, nullptr, nullptr);
+    std::string command = "\"" + std::string(self) + "\" --socket-child " + std::to_string(fd);
+    PROCESS_INFORMATION process{};
+    const BOOL started = ::CreateProcessA(nullptr, command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                                          &startup.StartupInfo, &process);
+    ::DeleteProcThreadAttributeList(startup.lpAttributeList);
+    closeEnd(fd);
+    if (!started)
+        return -1;
+    ::WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD code = 0;
+    ::GetExitCodeProcess(process.hProcess, &code);
+    ::CloseHandle(process.hThread);
+    ::CloseHandle(process.hProcess);
+    return static_cast<int>(code);
+}
+#else
+void closeEnd(rpc::SocketHandle fd) { ::close(fd); }
+
+/// Runs `self --socket-child 3` with `fd` as its descriptor 3; its exit code, or -1.
+int runSocketChild(const char* self, rpc::SocketHandle fd) {
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, fd, 3);
+    char* argv[] = {const_cast<char*>(self), const_cast<char*>("--socket-child"), const_cast<char*>("3"), nullptr};
+    pid_t pid = 0;
+    const int spawned = ::posix_spawn(&pid, self, &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    closeEnd(fd);
+    if (spawned != 0)
+        return -1;
+    int status = -1;
+    ::waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+#endif
+
 // A connected socket pair (Endpoint::serveSocket, Client::connectSocket): no socket file. The client end can go to a
 // process that has nothing else, as the sandboxed helper of an application.
 void testConnectedSocket(const char* self) {
@@ -332,56 +382,47 @@ void testConnectedSocket(const char* self) {
     CalcImpl calc;
     rpc::Endpoint endpoint(std::move(options));
     endpoint.add(calc);
-    int fds[2] = {-1, -1};
+    rpc::SocketHandle fds[2] = {};
     CHECK(rpc::localSocketPair(fds));
     endpoint.serveSocket(fds[0]);
     {
         rpc::Client client = rpc::Client::connectSocket(fds[1]);
         CHECK(CalcClient(client).Add(20, 22) == 42);
+#if defined(_WIN32)
+        CHECK(seenLocal && seenUid == 0);  // (this account)
+#else
         CHECK(seenLocal && seenUid == static_cast<int>(::getuid()));
+#endif
         CHECK(endpoint.stats().sessions == 1);
     }
     for (int i = 0; i < 100 && endpoint.stats().sessions != 0; ++i)
         std::this_thread::sleep_for(20ms);
     CHECK(endpoint.stats().sessions == 0);
 
-    // The client end in another process, as its descriptor 3.
-    int pair[2] = {-1, -1};
+    // The client end in another process.
+    rpc::SocketHandle pair[2] = {};
     CHECK(rpc::localSocketPair(pair));
     endpoint.serveSocket(pair[0]);
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, pair[1], 3);
-    char* argv[] = {const_cast<char*>(self), const_cast<char*>("--socket-child"), nullptr};
-    pid_t pid = 0;
-    const int spawned = ::posix_spawn(&pid, self, &actions, nullptr, argv, environ);
-    posix_spawn_file_actions_destroy(&actions);
-    ::close(pair[1]);
-    CHECK(spawned == 0);
-    if (spawned == 0) {
-        int status = -1;
-        ::waitpid(pid, &status, 0);
-        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    }
+    CHECK(runSocketChild(self, pair[1]) == 0);
 
     // A socket that is not a pair end: the client fails, it does not hang.
-    int none[2] = {-1, -1};
+    rpc::SocketHandle none[2] = {};
     CHECK(rpc::localSocketPair(none));
-    ::close(none[0]);
+    closeEnd(none[0]);
     CHECK(throwsCode(rpc::Code::Unavailable, [&] { rpc::Client::connectSocket(none[1]); }));
 
     // After shutdown: the end closes, and the client fails.
     endpoint.shutdown();
-    int late[2] = {-1, -1};
+    rpc::SocketHandle late[2] = {};
     CHECK(rpc::localSocketPair(late));
     endpoint.serveSocket(late[0]);
     CHECK(throwsCode(rpc::Code::Unavailable, [&] { rpc::Client::connectSocket(late[1]); }));
 }
 
-// The child of testConnectedSocket: descriptor 3 is its connection.
-int socketChild() {
+// The child of testConnectedSocket: `fd` is its connection.
+int socketChild(const char* fd) {
     try {
-        rpc::Client client = rpc::Client::connectSocket(3);
+        rpc::Client client = rpc::Client::connectSocket(static_cast<rpc::SocketHandle>(std::strtoull(fd, nullptr, 10)));
         CalcClient calc(client);
         const std::string big(300 * 1024, 'q');
         return calc.Add(40, 2) == 42 && calc.Echo(big)->result() == big ? 0 : 1;
@@ -391,13 +432,9 @@ int socketChild() {
     }
 }
 
-#endif
-
 int main(int argc, char** argv) {
-#if !defined(_WIN32)
-    if (argc > 1 && std::strcmp(argv[1], "--socket-child") == 0)
-        return socketChild();
-#endif
+    if (argc > 2 && std::strcmp(argv[1], "--socket-child") == 0)
+        return socketChild(argv[2]);
     testCalls();
     testConcurrency();
     testIdentityAndRefusal();
@@ -406,12 +443,7 @@ int main(int argc, char** argv) {
     testClientVanishes();
     testTooLarge();
     testNotALibrpcSocket();
-#if !defined(_WIN32)
     testConnectedSocket(argv[0]);
-#else
-    (void)argc;
-    (void)argv;
-#endif
     std::printf("%d checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

@@ -4,16 +4,20 @@
 #include "stream_socket.hpp"
 
 #include <afunix.h>
+#include <bcrypt.h>
 #include <io.h>
 #include <sddl.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "bcrypt.lib")
 
 namespace rpc::detail {
 
@@ -207,6 +211,56 @@ StreamSocket StreamSocket::listen(const std::string& path) {
     }
     setBlocking(listener.handle_, false);
     return listener;
+}
+
+StreamSocket StreamSocket::adopt(sys::socket_t handle) {
+    networking();
+    ::SetHandleInformation(reinterpret_cast<HANDLE>(handle), HANDLE_FLAG_INHERIT, 0);
+    setBlocking(handle, true);
+    return StreamSocket(handle);
+}
+
+bool StreamSocket::pair(uintptr_t handles[2]) noexcept {
+    try {
+        wchar_t folder[MAX_PATH + 1] = {};
+        if (::GetTempPathW(MAX_PATH + 1, folder) == 0)
+            return false;
+        // (A socket address has room for 107 bytes: a long folder goes in with its short name.)
+        wchar_t shorter[MAX_PATH + 1] = {};
+        if (std::wcslen(folder) > 60 && ::GetShortPathNameW(folder, shorter, MAX_PATH + 1) - 1 < MAX_PATH)
+            std::wcscpy(folder, shorter);
+        uint64_t random[2];
+        if (::BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(random), sizeof random, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+            return false;
+        wchar_t name[40];
+        std::swprintf(name, 40, L"rpc%016llx%016llx", static_cast<unsigned long long>(random[0]), static_cast<unsigned long long>(random[1]));
+        const std::wstring path = std::wstring(folder) + name;
+        char utf8[sizeof(sockaddr_un::sun_path)] = {};
+        if (::WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, utf8, sizeof utf8, nullptr, nullptr) == 0) {
+            ::WSASetLastError(WSAENAMETOOLONG);
+            return false;
+        }
+        const sockaddr_un address = addressOf(utf8);
+        StreamSocket listener(newSocket()), client(newSocket()), server;
+        if (::bind(listener.handle_, reinterpret_cast<const sockaddr*>(&address), sizeof address) != 0)
+            return false;
+        const bool connected = ::listen(listener.handle_, 1) == 0 &&
+                               ::connect(client.handle_, reinterpret_cast<const sockaddr*>(&address), sizeof address) == 0;
+        if (connected)
+            server = listener.accept();
+        const int error = sys::lastSocketError();
+        ::DeleteFileW(path.c_str());
+        // (Another process that found the file and connected first: no pair.)
+        if (!server || server.peer().pid != ::GetCurrentProcessId()) {
+            ::WSASetLastError(connected ? WSAECONNABORTED : error);
+            return false;
+        }
+        handles[0] = std::exchange(server.handle_, sys::kInvalidSocket);
+        handles[1] = std::exchange(client.handle_, sys::kInvalidSocket);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 StreamSocket StreamSocket::accept() const {
